@@ -1,0 +1,86 @@
+name: Create frontend yarn offline mirror
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Cloudreve tag, e.g. 4.19.1"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  yarn-offline-mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Cloudreve source at tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+
+      - name: Install Yarn 1.22
+        run: npm install -g yarn@1.22.22
+
+      - name: Generate yarn offline mirror
+        id: mirror
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          COMMIT=$(git ls-tree HEAD assets | awk '{print $3}')
+          [[ -n "${COMMIT}" ]] || {
+            echo "assets submodule commit not found" >&2
+            exit 1
+          }
+
+          echo "frontend commit: ${COMMIT}"
+
+          WORK="${RUNNER_TEMP}/frontend-${COMMIT}"
+          mkdir -p "${WORK}"
+          curl -fL "https://github.com/cloudreve/frontend/archive/${COMMIT}.tar.gz" \
+            | tar -xz -C "${WORK}" --strip-components=1
+
+          cd "${WORK}"
+
+          cat > .yarnrc <<'EOF'
+          yarn-offline-mirror "./offline-mirror"
+          yarn-offline-mirror-pruning false
+          EOF
+
+          # 生成 mirror：使用独立 cache，确保所有 tarball 都进入 offline-mirror
+          rm -rf node_modules offline-mirror
+          yarn install --frozen-lockfile --ignore-scripts \
+            --cache-folder "${RUNNER_TEMP}/yarn-cache"
+
+          # 离线验证：使用全新空 cache + --offline，确保不依赖网络或旧 cache
+          rm -rf node_modules
+          yarn install --offline --frozen-lockfile \
+            --cache-folder "${RUNNER_TEMP}/verify-cache"
+
+          export NODE_OPTIONS="--max-old-space-size=8192"
+          yarn run build
+
+          OUT="${GITHUB_WORKSPACE}/frontend-offline-mirror-${COMMIT}.tar.xz"
+          tar --sort=name --mtime='UTC 2020-01-01' \
+            --owner=0 --group=0 --numeric-owner \
+            -C "${WORK}" -cJf "${OUT}" offline-mirror
+
+          echo "file=${OUT}" >> "${GITHUB_OUTPUT}"
+          ls -lh "${OUT}"
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: ${{ steps.mirror.outputs.file }}
+          overwrite_files: true
